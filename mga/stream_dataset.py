@@ -168,15 +168,7 @@ class StreamerFrame(wx.Frame):
             os.system("cd SharedMemoryVideoBuffers && make && cd ..")
             os.system("ln -s SharedMemoryVideoBuffers/libSharedMemoryVideoBuffers.so" )
 
-        # Ensure the shared memory server is running
-        import subprocess
-        result = subprocess.run(["pgrep", "-x", "server"], capture_output=True)
-        if result.returncode != 0:
-            print("Starting shared memory server...")
-            subprocess.Popen(["SharedMemoryVideoBuffers/server", "--nokb"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.5)  # give it time to initialize
-
+        # SharedMemoryManager creates the shared memory context itself: no server process needed
         self.smm = SharedMemoryManager("libSharedMemoryVideoBuffers.so", 
                                        descriptor="video_frames.shm", 
                                        frameName=stream_name, 

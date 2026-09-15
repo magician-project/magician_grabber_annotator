@@ -32,12 +32,15 @@ xhost +local:docker
 
 # --network host  : ROS2 DDS (multicast/unicast) works transparently with the host
 # --ipc host      : shared memory segments (SharedMemoryManager) are shared with the host
+# --pid host      : the shared memory library tells live processes from dead ones by PID, so every
+#                   process sharing those segments must see the same PIDs
 docker run -d \
     --gpus all \
     --shm-size 32G \
     --cap-add=SYS_NICE \
     --network host \
     --ipc host \
+    --pid host \
     --mount type=tmpfs,destination=/home/user/ram,tmpfs-mode=1777 \
     -e DISPLAY=$DISPLAY \
     -v /tmp/.X11-unix:/tmp/.X11-unix \
