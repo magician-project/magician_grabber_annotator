@@ -520,7 +520,7 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
     itemBenchmarkAcc  = toolsMenu.Append(wx.ID_UNINDENT, "&Benchmark Accuracy based on loaded NN", "Benchmark Accuracy Classifier")
     toolsMenu.AppendSeparator()
     itemMakeVideo     = toolsMenu.Append(wx.ID_ANY, "&Make Video", "Render all frames to a video file")
-    itemImageSnapshot = toolsMenu.Append(wx.ID_ANY, "&Image Snapshot", "Save 4 PNGs of the current frame (left/right, with and without overlays)")
+    itemImageSnapshot = toolsMenu.Append(wx.ID_ANY, "&Image Snapshot", "Save PNGs of the current frame (left/right, with and without overlays) plus its annotations JSON")
     self.Bind(wx.EVT_MENU, self.onOpenMagnifier,itemMagnify)
     self.Bind(wx.EVT_MENU, self.onRecordDataset,itemRecordDataset)
     self.Bind(wx.EVT_MENU, self.onCreateDataset,itemCreateDataset)
@@ -3255,7 +3255,8 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
    def onImageSnapshot(self, event):
         """Save 5 PNGs of the current frame into snapshots/: snap_<serial>_L.png / _LO.png
         (left, plain / with overlays), _R.png / _RO.png (right), and _M.png (monochrome
-        average of the 4 polarization channels), where <serial> is the next incremental
+        average of the 4 polarization channels), plus snap_<serial>.json with the
+        frame's annotations, where <serial> is the next incremental
         snapshot number. Plain images: the pre-classifier render for the left, the
         annotation-free base for the right; overlays straight from the displayed
         bitmaps -- all at panel resolution."""
@@ -3304,15 +3305,29 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
             else:
                 print("Image Snapshot: failed to write", path)
 
+        # The frame's annotations, in the same schema as its colorFrame_*.json
+        # (coordinates in source-image pixels, not snapshot-panel pixels).
+        annotations = annotation_to_dict(
+            self.points_of_interest, self.points_classes, self.points_severities,
+            self.points_sources, self.regions_of_interest,
+            self.width, self.height, self.filehash,
+            tenengrad=self.tenengrad_focus_measure,
+            light_direction=self.lightComboBox.GetValue(),
+            tracking=self.tracking)
+        annotations["sourceFrame"] = self.filepath
+        path = os.path.join("snapshots", "snap_%05d.json" % serial)
+        if write_annotation_json(path, annotations, tag="Image Snapshot:"):
+            saved.append(path)
+
         #wx.MessageBox("Saved %d of 4 snapshots:\n%s" % (len(saved), "\n".join(saved)),
         #              "Image Snapshot", wx.OK | wx.ICON_INFORMATION)
 
    def _nextSnapshotSerial(self):
-        """Next snapshot serial: one past the highest snap_NNNNN_*.png already in
+        """Next snapshot serial: one past the highest snap_NNNNN_*.png / .json already in
         snapshots/ (0 when the folder holds no snapshots)."""
         serial = -1
         for name in os.listdir("snapshots"):
-            parts = name.split("_")
+            parts = os.path.splitext(name)[0].split("_")
             if name.startswith("snap_") and len(parts) > 1 and parts[1].isdigit():
                 serial = max(serial, int(parts[1]))
         return serial + 1

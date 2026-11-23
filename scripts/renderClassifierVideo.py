@@ -36,30 +36,60 @@ QUARANTINE_PX = 32   # as magician_vision_classifier's eval_step_curve.py: tiles
                      # defect point are neither defect nor clean, so they are not scored
 
 
-def defect_points(json_path):
-    """Annotated defect points of a frame, in half-res (debayered) pixels."""
+GREEN, RED = (0, 220, 0), (40, 40, 255)   # BGR: true / false positive (and missed defects)
+
+
+def defect_points(json_path, merges, drops, classes):
+    """Annotated defect points of a frame in half-res (debayered) pixels, with the model class
+    each maps to, or None when the model has no such class (e.g. dust): such points are not
+    scored but still keep nearby tiles out of the FP count, as in eval_step_curve.py."""
     try:
         with open(json_path) as f:
             d = json.load(f)
     except (OSError, ValueError):
         return []
-    return [(int(x) // 2, int(y) // 2) for (x, y), c in zip(d.get("pointClicks", []), d.get("pointClasses", []))
-            if c not in ("Clean", "RLClean")]
+    sev, out = d.get("pointSeverities", []), []
+    for i, ((x, y), c) in enumerate(zip(d.get("pointClicks", []), d.get("pointClasses", []))):
+        if c in ("Clean", "RLClean"):
+            continue
+        name = "class_" + (c + (sev[i] if i < len(sev) else "")).replace(" ", "")
+        name = merges.get(name, name)
+        out.append((int(x) // 2, int(y) // 2, name if name in classes and name not in drops else None))
+    return out
 
 
-def score(points, gt, tile):
-    """Per detected tile: TP if it contains an annotated point, 'near' if it is within
-    QUARANTINE_PX of one (not scored, like the evaluation), FP otherwise."""
-    tp = near = 0
+def match(points, gt, tile):
+    """Per detected tile: 'tp' if it contains a scored annotated point, 'near' if it is within
+    QUARANTINE_PX of any annotated point (not scored, like the evaluation), else 'fp'.
+    Also returns the scored points with no detected tile within QUARANTINE_PX (missed defects):
+    the same distance that makes a detection count as correct, so a cross never sits on a
+    detection drawn as correct."""
+    verdict, hit = [], set()
     for cx, cy in points:
         x0, y0 = cx - tile // 2, cy - tile // 2
-        d = min((max(x0 - px, 0, px - (x0 + tile - 1)) ** 2 + max(y0 - py, 0, py - (y0 + tile - 1)) ** 2
-                 for px, py in gt), default=None)
-        if d == 0:
-            tp += 1
-        elif d is not None and d < QUARANTINE_PX ** 2:
-            near += 1
-    return tp, near, len(points) - tp - near
+        v = "fp"
+        for j, (px, py, cls) in enumerate(gt):
+            d2 = max(x0 - px, 0, px - (x0 + tile - 1)) ** 2 + max(y0 - py, 0, py - (y0 + tile - 1)) ** 2
+            if d2 == 0 and cls is not None:
+                v = "tp"
+                hit.add(j)
+            elif d2 < QUARANTINE_PX ** 2:
+                v = "near" if v == "fp" else v
+                if cls is not None:
+                    hit.add(j)
+        verdict.append(v)
+    return verdict, [g for j, g in enumerate(gt) if g[2] is not None and j not in hit]
+
+
+def draw_verdict(img, x, y, s, good):
+    """Tick (true positive) or x (false positive) icon, bottom-left corner at (x, y)."""
+    if good:
+        lines = [((x, y - s // 2), (x + s // 3, y)), ((x + s // 3, y), (x + s, y - s))]
+    else:
+        lines = [((x, y - s), (x + s, y)), ((x, y), (x + s, y - s))]
+    for t, col in ((8, (0, 0, 0)), (3, GREEN if good else RED)):
+        for a, b in lines:
+            cv2.line(img, a, b, col, t, cv2.LINE_AA)
 
 
 def draw_stats(width, tp, near, fp, tiles, per_frame):
@@ -88,9 +118,11 @@ def pretty(cls):
     return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).strip()
 
 
-def draw_marks(img, points, colors, style, size, names=None):
+def draw_marks(img, points, colors, style, size, names=None, ok=None):
     """Big detection marks with a dark outline: a cross per tile (annotator look), a filled
-    tile region, or one labelled outline per cluster of neighbouring tiles (majority class)."""
+    tile region, or one labelled outline per cluster of neighbouring tiles (majority class).
+    With `ok` (per point: matches the ground truth), clusters are green with a tick when any
+    of their tiles matches and red with an x otherwise, instead of the class colour."""
     if style == "cluster":
         if not points:
             return img
@@ -103,14 +135,22 @@ def draw_marks(img, points, colors, style, size, names=None):
             idx = [i for i, c in enumerate(comp) if c == k]
             cs = [colors[i] for i in idx]
             c = max(set(cs), key=cs.count)
+            label = names[c] if names else None
+            if ok is not None:
+                good = any(ok[i] for i in idx)
+                c = GREEN if good else RED
             cnts, _ = cv2.findContours((lab == k).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(img, cnts, -1, (0, 0, 0), 9, cv2.LINE_AA)
             cv2.drawContours(img, cnts, -1, c, 4, cv2.LINE_AA)
-            if names:
+            if label:
                 bx, by, bw, bh = cv2.boundingRect(cnts[0])
-                tw = cv2.getTextSize(names[c], cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)[0][0]
+                icon = 28 if ok is not None else 0
+                tw = icon + cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)[0][0]
                 x = bx + bw + 6 if bx + bw + 6 + tw < img.shape[1] else bx - 6 - tw
-                draw_text(img, names[c], (max(x, 0), min(by + 24, img.shape[0] - 50)), 0.8, c)
+                x, y = max(x, 0), min(by + 24, img.shape[0] - 50)
+                if ok is not None:
+                    draw_verdict(img, x, y, 20, good)
+                draw_text(img, label, (x + icon, y), 0.8, c)
         return img
     if style == "cross":
         for (x, y), c in zip(points, colors):
@@ -196,10 +236,11 @@ def main():
     colors = [tuple(int(v) for v in c[::-1]) for c in clf.class_colors]  # RGB -> BGR
     clean = [i for i, c in enumerate(clf.classes) if c.lower() in ("class_clean", "clean")]
     legend = [(pretty(c), colors[i]) for i, c in enumerate(clf.classes) if i not in clean]
+    merges, drops = clf.cfg.get("class_merges") or {}, set(clf.cfg.get("drop_classes") or [])
 
     out = args.out or "%s_%s.mp4" % (os.path.basename(os.path.normpath(args.dataset)), "_".join(ways))
     enc = None
-    tp = near = fp = tiles = 0
+    tp = near = fp = tiles = n_gt = n_missed = 0
     prev = None
     for n, fname in enumerate(frames):
         idx = int(re.search(r"(\d+)\.\w+$", fname).group(1))
@@ -221,15 +262,22 @@ def main():
         keep = [i for i, c in enumerate(resp["classIDs"]) if c not in clean]
         pts = [tuple(int(v) for v in resp["points"][i]) for i in keep]
         cols = [colors[resp["classIDs"][i]] for i in keep]
-        gt = defect_points(os.path.join(args.dataset, os.path.splitext(fname)[0] + ".json"))
-        tp, near, fp = (a + b for a, b in zip((tp, near, fp), score(pts, gt, clf.tile_size)))
+        gt = defect_points(os.path.join(args.dataset, os.path.splitext(fname)[0] + ".json"),
+                           merges, drops, clf.classes)
+        verdict, missed = match(pts, gt, clf.tile_size)
+        tp, near, fp = tp + verdict.count("tp"), near + verdict.count("near"), fp + verdict.count("fp")
+        n_gt += sum(g[2] is not None for g in gt)
+        n_missed += len(missed)
         h, w = panels[0].shape[:2]
         per_frame = ((h - clf.tile_size) // clf.step + 1) * ((w - clf.tile_size) // clf.step + 1)
         tiles += per_frame
         for k, p in enumerate(panels):
             if args.panels == "all" or k == len(panels) - 1:
                 panels[k] = draw_marks(np.ascontiguousarray(p), pts, cols, args.marks, args.mark_size,
-                                       {colors[i]: pretty(c) for i, c in enumerate(clf.classes)})
+                                       {colors[i]: pretty(c) for i, c in enumerate(clf.classes)},
+                                       [v != "fp" for v in verdict])
+                for x, y, _ in missed:   # a small unlabelled red x on every missed annotated defect
+                    draw_verdict(panels[k], x - args.mark_size // 2, y + args.mark_size // 2, args.mark_size, False)
             draw_text(panels[k], ways[k], (12, p.shape[0] - 16), 1.0)
         frame = np.ascontiguousarray(np.hstack(panels))
         if args.legend:
@@ -247,7 +295,8 @@ def main():
     enc.stdin.close()
     if enc.wait() != 0:
         sys.exit("ffmpeg failed")
-    print(f"wrote {out}  (tiles {tiles:,}, TP {tp:,}, near {near:,}, FP {fp:,})")
+    print(f"wrote {out}  (tiles {tiles:,}, TP {tp:,}, near {near:,}, FP {fp:,}; "
+          f"annotated defects {n_gt:,}, missed {n_missed:,})")
 
 
 if __name__ == "__main__":
