@@ -167,7 +167,7 @@ from mga.core.read_data_annotator import repackPolarToMosaic,readPolarPNMToRGBAL
 
 from mga.core.read_data_annotator import resolve_annotation_json_path, checkIfFileExists, checkIfPathIsDirectory
 from mga.core.read_data_annotator import annotation_json_path, read_annotation_json, dataset_images
-from mga.core.frame_processing import loadFrameMosaic, PROCESSOR_WAYS, pixels_to_mm
+from mga.core.frame_processing import loadFrameMosaic, mosaicToBGR, PROCESSOR_WAYS, pixels_to_mm
 from mga.core.tracking import (estimateFrameAffine,
                                SAME_LIGHT_SEARCH_MAX, SAME_LIGHT_MIN_SIMILARITY,
                                lighting_fingerprint_cached, tracking_record,
@@ -293,7 +293,7 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
         self.lastFrameFile       = None  # per-dataset last.frame path, set in openDataset
         self._base_cache         = None  # (img, fg, left_bmp, right_bmp, left_ok): annotation-free bases for fast onView redraws
         self.leftViewImage       = None  # processed image shown in the left panel (imageCtrl)
-        self.leftViewImageOriginal = None  # plain pre-classifier render of the left panel (for Image Snapshot _L.png)
+        self._classifierVizFullRes = None  # classifier visualization at native resolution, before the panel rescale (for Image Snapshot _LO.png)
         self.rightViewImage      = None  # foreground/visualization image shown in the right panel (secondaryImageCtrl)
         self._currentImgPNM      = None  # raw/repacked polarization mosaic for the current frame (for Image Snapshot _M.png)
         # --- annotation-effort statistics for the current dataset session (committed to info.json on Finalize) ---
@@ -520,7 +520,7 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
     itemBenchmarkAcc  = toolsMenu.Append(wx.ID_UNINDENT, "&Benchmark Accuracy based on loaded NN", "Benchmark Accuracy Classifier")
     toolsMenu.AppendSeparator()
     itemMakeVideo     = toolsMenu.Append(wx.ID_ANY, "&Make Video", "Render all frames to a video file")
-    itemImageSnapshot = toolsMenu.Append(wx.ID_ANY, "&Image Snapshot", "Save PNGs of the current frame (left/right, with and without overlays) plus its annotations JSON")
+    itemImageSnapshot = toolsMenu.Append(wx.ID_ANY, "&Image Snapshot", "Save full-resolution PNGs of the current frame (left/right, with and without overlays) plus its annotations JSON")
     self.Bind(wx.EVT_MENU, self.onOpenMagnifier,itemMagnify)
     self.Bind(wx.EVT_MENU, self.onRecordDataset,itemRecordDataset)
     self.Bind(wx.EVT_MENU, self.onCreateDataset,itemCreateDataset)
@@ -1949,15 +1949,17 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
            else:
                print("No annotations found for ", filepath, " / ", resolved)
 
-   def _renderForeground(self, imgCV, cached):
+   def _renderForeground(self, imgCV, cached, rescale=True):
        """Right-panel visualization: the polarization/DoLP/... render of the frame
-       (with the Sobel pre-step), or the prefetched render when it matches."""
+       (with the Sobel pre-step), or the prefetched render when it matches.
+       rescale=False returns the native-resolution render (pass cached=None)."""
        if cached is not None:
            return cached['foreground']
        if (self.processingWay==3):
            imgCV = detect_sobel_edges(imgCV)
            self.processingWay=0
-       return self.rescaleCVMAT(convertPolarCVMATToRGB(imgCV,way=self.processingWay,brightness=self.brightness_offset, contrast=self.contrast_offset))
+       img = convertPolarCVMATToRGB(imgCV,way=self.processingWay,brightness=self.brightness_offset, contrast=self.contrast_offset)
+       return self.rescaleCVMAT(img) if rescale else img
 
    def _runClassifierOnFrame(self, imgPNM):
        """Run the ACTIVE classifier (1-stage or 2-stage ensemble, per the GUI
@@ -1965,6 +1967,7 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
        annotations, and return the rescaled classifier visualization for the
        left panel — or None when the classifier is disabled or suppressed (the
        boot-logo "default" dataset), so the caller shows the plain base render."""
+       self._classifierVizFullRes = None
        if not (useClassifier and not self.classifierDisabledCheckbox.GetValue()): #<- Only use classifier when classifier is on
            return None
 
@@ -1979,14 +1982,16 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
             self.EnsembleClassifierPnm.step = self.classifierTileSize.GetValue()
             self._applyGateSettings(self.EnsembleClassifierPnm) #parallel=True	Re-tiles the full image per model (selected-tile optimization is lost); Python GIL + shared CUDA queue limits real overlap.
             imgRGBFromClassifier, occupancy, self.AIAnnotations = self.EnsembleClassifierPnm.forward(imgPNM, majorityVote=self.classifierMajorityVoting.GetValue(), parallel=False, multimodel=self.parallellTwoStage.GetValue())
-            imgRGBFromClassifier = self.rescaleCVMAT(convertRGBCVMATToRGB(imgRGBFromClassifier,brightness=self.brightness_offset, contrast=self.contrast_offset))
+            self._classifierVizFullRes = convertRGBCVMATToRGB(imgRGBFromClassifier,brightness=self.brightness_offset, contrast=self.contrast_offset)
+            imgRGBFromClassifier = self.rescaleCVMAT(self._classifierVizFullRes)
             self.classifierInfo.SetLabel("2-stage: %0.2f Hz" % self.EnsembleClassifierPnm.hz)
          else:
             print("Image classification done through regular 1-stage classifier")
             self.ClassifierPnm.step = self.classifierTileSize.GetValue()
             self._applyGateSettings(self.ClassifierPnm)
             imgRGBFromClassifier,occupancy, self.AIAnnotations = self.ClassifierPnm.forward(imgPNM, majorityVote=self.classifierMajorityVoting.GetValue(), erosion_kernel=self.erodeKernelSize.GetValue(),erosion_threshold=self.erodeThreshold.GetValue())
-            imgRGBFromClassifier = self.rescaleCVMAT(convertRGBCVMATToRGB(imgRGBFromClassifier,brightness=self.brightness_offset, contrast=self.contrast_offset))
+            self._classifierVizFullRes = convertRGBCVMATToRGB(imgRGBFromClassifier,brightness=self.brightness_offset, contrast=self.contrast_offset)
+            imgRGBFromClassifier = self.rescaleCVMAT(self._classifierVizFullRes)
             self.classifierInfo.SetLabel("1-stage: %0.2f Hz" % self.ClassifierPnm.hz)
 
        # Correlation stats against the user's annotations (matches the original,
@@ -2013,14 +2018,16 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
        self.classifierInfo.SetLabel(self.stats.get_summary_string())
        return imgRGBFromClassifier
 
-   def _classifierBaseImage(self, imgPNM, cached):
+   def _classifierBaseImage(self, imgPNM, cached, rescale=True):
        """Plain RGBA base render for the left panel when the classifier is off:
-       the prefetched render when it matches, otherwise a fresh decode."""
+       the prefetched render when it matches, otherwise a fresh decode.
+       rescale=False returns the native-resolution render (pass cached=None)."""
        if cached is not None:
            return cached['processed']
        rgba = readPolarPNMToRGBALive(imgPNM)
        classifierBaseImg = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
-       return self.rescaleCVMAT(convertRGBCVMATToRGB(classifierBaseImg, brightness=self.brightness_offset, contrast=self.contrast_offset))
+       img = convertRGBCVMATToRGB(classifierBaseImg, brightness=self.brightness_offset, contrast=self.contrast_offset)
+       return self.rescaleCVMAT(img) if rescale else img
 
    def onProcessNewImageSample(self,filepath):
            # Always start from a clean frame; we may restore JSON or apply carried points below
@@ -2091,11 +2098,6 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
               processed_img = self._runClassifierOnFrame(imgPNM)
               if processed_img is None:
                   processed_img = self._classifierBaseImage(imgPNM, cached)
-                  self.leftViewImageOriginal = processed_img
-              else:
-                  # The left panel shows the classifier visualization; keep the plain
-                  # pre-classifier render for the Image Snapshot _L.png files.
-                  self.leftViewImageOriginal = self._classifierBaseImage(imgPNM, None)
               self.leftViewImage = processed_img
 
               if (self.lightComboBox.GetValue()=="Unknown"): #If we don't have a light orientation set
@@ -2108,7 +2110,6 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
            else:
               processed_img                      = imgCV
               self.leftViewImage           = imgCV
-              self.leftViewImageOriginal   = imgCV
               self.rightViewImage = imgCV
            self.width  = processed_img.shape[1]
            self.height = processed_img.shape[0]
@@ -3253,50 +3254,51 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
         export_dataset_video(self)
 
    def onImageSnapshot(self, event):
-        """Save 5 PNGs of the current frame into snapshots/: snap_<serial>_L.png / _LO.png
-        (left, plain / with overlays), _R.png / _RO.png (right), and _M.png (monochrome
-        average of the 4 polarization channels), plus snap_<serial>.json with the
-        frame's annotations, where <serial> is the next incremental
-        snapshot number. Plain images: the pre-classifier render for the left, the
-        annotation-free base for the right; overlays straight from the displayed
-        bitmaps -- all at panel resolution."""
-        if not self.filepath or self.rightViewImage is None:
+        """Save 5 PNGs of the current frame into snapshots/ at the camera's native
+        resolution (the demosaiced frame, 1224x1024): snap_<serial>_L.png / _LO.png
+        (left: plain pre-classifier render / the left view -- the classifier
+        visualization when it ran -- with annotations), _R.png / _RO.png (right
+        visualization, plain / with annotations), and _M.png (monochrome average of
+        the 4 polarization channels), plus snap_<serial>.json with the frame's
+        annotations, where <serial> is the next incremental snapshot number. The
+        images are re-rendered from the frame, not grabbed from the downscaled panels."""
+        if not self.filepath or self._currentImgPNM is None:
             wx.MessageBox("No frame loaded.", "Image Snapshot", wx.OK | wx.ICON_INFORMATION)
             return
 
-        left_bmp, right_bmp, left_ok = self._baseBitmapsForView()
-        # _L.png must show the image before the classifier visualization, but the
-        # left panel holds the classifier output when it ran. Rebuild the plain
-        # base from the render saved at frame load instead.
-        if self.leftViewImageOriginal is not None:
-            left_img = self.rescaleCVMAT(self.leftViewImageOriginal)
-            left_bmp = wx.Bitmap.FromBuffer(left_img.shape[1], left_img.shape[0], left_img)
-            left_ok  = left_bmp.IsOk()
-        if not left_ok:
-            wx.MessageBox("Left image is not available for the current frame.",
-                          "Image Snapshot", wx.OK | wx.ICON_WARNING)
-            return
-        if not (right_bmp and right_bmp.IsOk()):
-            wx.MessageBox("Right image is not available for the current frame.",
-                          "Image Snapshot", wx.OK | wx.ICON_WARNING)
-            return
+        imgPNM      = self._currentImgPNM
+        left_plain  = self._classifierBaseImage(imgPNM, None, rescale=False)
+        right_plain = self._renderForeground(mosaicToBGR(imgPNM), None, rescale=False)
+        left_view   = self._classifierVizFullRes if self._classifierVizFullRes is not None else left_plain
+        rgba = readPolarPNMToRGBALive(imgPNM)  # ch0..3 = p0,p45,p90,p135
+        mono = cv2.cvtColor(rgba.astype(np.float32).mean(axis=2).astype(np.uint8), cv2.COLOR_GRAY2RGB)
 
-        mono_bmp = None
-        if self._currentImgPNM is not None:
-            rgba = readPolarPNMToRGBALive(self._currentImgPNM)  # ch0..3 = p0,p45,p90,p135
-            mono = rgba.astype(np.float32).mean(axis=2).astype(np.uint8)
-            mono_rgb = self.rescaleCVMAT(cv2.cvtColor(mono, cv2.COLOR_GRAY2RGB))
-            mono_bmp = wx.Bitmap.FromBuffer(mono_rgb.shape[1], mono_rgb.shape[0], mono_rgb)
+        def to_bmp(img):
+            img = np.ascontiguousarray(img)
+            return wx.Bitmap.FromBuffer(img.shape[1], img.shape[0], img)
+
+        def with_points(img, checkmarks):
+            # Points are in full-mosaic coords; the ratio maps them onto this image.
+            return self._annotate_bitmap_with_points(to_bmp(img),
+                                                     self.viewedImageFullWidth  / img.shape[1],
+                                                     self.viewedImageFullHeight / img.shape[0],
+                                                     checkmarks=checkmarks)
+
+        left_overlay  = (with_points(left_view, True) if self.DRAW_TARGET & self.DRAW_TARGET_LEFT
+                         else to_bmp(left_view))
+        left_overlay  = self._annotate_bitmap_with_hz(left_overlay)
+        right_overlay = (with_points(right_plain, False) if self.DRAW_TARGET & self.DRAW_TARGET_RIGHT
+                         else to_bmp(right_plain))
 
         os.makedirs("snapshots", exist_ok=True)
         serial = self._nextSnapshotSerial()
 
         saved = []
-        for suffix, bmp in (("_L.png",  left_bmp),
-                            ("_LO.png", self.imageCtrl.GetBitmap()),
-                            ("_R.png",  right_bmp),
-                            ("_RO.png", self.secondaryImageCtrl.GetBitmap()),
-                            ("_M.png",  mono_bmp)):
+        for suffix, bmp in (("_L.png",  to_bmp(left_plain)),
+                            ("_LO.png", left_overlay),
+                            ("_R.png",  to_bmp(right_plain)),
+                            ("_RO.png", right_overlay),
+                            ("_M.png",  to_bmp(mono))):
             if not (bmp and bmp.IsOk()):
                 continue
             path = os.path.join("snapshots", "snap_%05d%s" % (serial, suffix))
@@ -3306,7 +3308,8 @@ class PhotoCtrl(wx.App, ClassifierTabMixin, AutomationTabMixin):
                 print("Image Snapshot: failed to write", path)
 
         # The frame's annotations, in the same schema as its colorFrame_*.json
-        # (coordinates in source-image pixels, not snapshot-panel pixels).
+        # (point/region coordinates in full sensor-mosaic pixels, i.e. 2x the
+        # snapshot PNG pixels; width/height are the annotation panel size).
         annotations = annotation_to_dict(
             self.points_of_interest, self.points_classes, self.points_severities,
             self.points_sources, self.regions_of_interest,
